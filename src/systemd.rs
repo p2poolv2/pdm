@@ -514,27 +514,27 @@ fn resolve_grafana_home(binary: &Path) -> Result<Option<PathBuf>> {
     let Some(bin_dir) = canonical.parent() else {
         return Ok(None);
     };
-    if bin_dir.file_name().is_some_and(|name| name == "bin") {
-        if let Some(root) = bin_dir.parent() {
-            if root.join("public").is_dir() && root.join("conf/defaults.ini").is_file() {
-                return Ok(Some(root.to_path_buf()));
-            }
-            if ![
-                "/usr/bin",
-                "/usr/sbin",
-                "/usr/local/bin",
-                "/usr/local/sbin",
-                "/bin",
-                "/sbin",
-            ]
-            .iter()
-            .any(|standard| bin_dir == Path::new(standard))
-            {
-                anyhow::bail!(
-                    "Grafana tarball installation is missing public/ or conf/defaults.ini assets beside {}",
-                    binary.display()
-                );
-            }
+    if bin_dir.file_name().is_some_and(|name| name == "bin")
+        && let Some(root) = bin_dir.parent()
+    {
+        if root.join("public").is_dir() && root.join("conf/defaults.ini").is_file() {
+            return Ok(Some(root.to_path_buf()));
+        }
+        if ![
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/bin",
+            "/sbin",
+        ]
+        .iter()
+        .any(|standard| bin_dir == Path::new(standard))
+        {
+            anyhow::bail!(
+                "Grafana tarball installation is missing public/ or conf/defaults.ini assets beside {}",
+                binary.display()
+            );
         }
     }
     let package_home = Path::new("/usr/share/grafana");
