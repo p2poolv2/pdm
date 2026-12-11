@@ -247,6 +247,7 @@ impl P2PoolStatusView {
 
         f.render_widget(paragraph, area);
     }
+
     fn short_value(value: &str, max_len: usize) -> String {
         if value.len() <= max_len {
             return value.to_string();
@@ -695,6 +696,9 @@ mod tests {
 
         assert!(output.contains("Instance       : signet"));
         assert!(output.contains("Service Status : Running"));
+        assert!(!output.contains("Prometheus"));
+        assert!(!output.contains("Grafana"));
+        assert!(!output.contains("[p] Start"));
         assert!(!output.contains("Stopped"));
     }
 

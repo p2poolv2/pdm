@@ -11,7 +11,10 @@ use crate::components::p2pool_websocket::{
 };
 use crate::components::settings_view::SettingsView;
 use crate::settings::{self, Settings};
-use crate::systemd::{P2PoolV2Service, ServiceAction, instance_from_config_path};
+use crate::systemd::{
+    MonitoringService, MonitoringServices, P2PoolV2Service, ServiceAction,
+    instance_from_config_path,
+};
 use p2poolv2_config::Config as P2PoolConfig;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -22,6 +25,7 @@ pub const SIDEBAR_ITEMS: &[(&str, CurrentScreen)] = &[
     ("Bitcoin Status", CurrentScreen::BitcoinStatus),
     ("P2Pool Config", CurrentScreen::P2PoolConfig),
     ("P2Pool Status", CurrentScreen::P2PoolStatus),
+    ("Monitoring", CurrentScreen::Monitoring),
     ("Settings", CurrentScreen::Settings),
 ];
 
@@ -43,6 +47,7 @@ pub enum CurrentScreen {
     BitcoinStatus,
     P2PoolConfig,
     P2PoolStatus,
+    Monitoring,
     FileExplorer,
     Settings,
 }
@@ -75,10 +80,25 @@ pub enum AppAction {
     SaveP2PoolConfig,
     /// Applies a systemd action to the P2Poolv2 service instance
     P2PoolService(ServiceAction),
+    /// Applies a systemd action to a Prometheus or Grafana service.
+    MonitoringService(MonitoringService, ServiceAction),
     // Open the file explorer to pick a path for a settings field (field index)
     OpenExplorerForSettings(usize),
     // Clear a settings field by index, setting it back to None
     ClearSettingsField(usize),
+}
+
+pub(crate) enum MonitoringServiceUpdate {
+    Statuses {
+        prometheus: Result<String, String>,
+        grafana: Result<String, String>,
+    },
+    Action {
+        service: MonitoringService,
+        action: ServiceAction,
+        result: Result<(), String>,
+        status: Result<String, String>,
+    },
 }
 
 pub struct App {
@@ -121,6 +141,13 @@ pub struct App {
     pub p2pool_running_status: Option<Result<bool, String>>,
     pub p2pool_running_status_tx: mpsc::UnboundedSender<(String, anyhow::Result<bool>)>,
     pub p2pool_running_status_rx: mpsc::UnboundedReceiver<(String, anyhow::Result<bool>)>,
+    pub prometheus_service_status: Option<Result<String, String>>,
+    pub grafana_service_status: Option<Result<String, String>>,
+    pub monitoring_service_message: Option<String>,
+    pub(crate) monitoring_section_visible: bool,
+    pub(crate) monitoring_status_refresh_pending: bool,
+    pub(crate) monitoring_update_tx: mpsc::UnboundedSender<MonitoringServiceUpdate>,
+    pub(crate) monitoring_update_rx: mpsc::UnboundedReceiver<MonitoringServiceUpdate>,
     pub bitcoin_chain_info_tx: mpsc::UnboundedSender<anyhow::Result<BitcoinChainInfo>>,
     pub bitcoin_chain_info_rx: mpsc::UnboundedReceiver<anyhow::Result<BitcoinChainInfo>>,
     pub p2pool_live_tx: mpsc::UnboundedSender<anyhow::Result<LiveP2PoolEvent>>,
@@ -144,6 +171,7 @@ impl App {
         let (share_info_tx, share_info_rx) = mpsc::unbounded_channel();
         let (p2pool_live_tx, p2pool_live_rx) = mpsc::unbounded_channel();
         let (p2pool_running_status_tx, p2pool_running_status_rx) = mpsc::unbounded_channel();
+        let (monitoring_update_tx, monitoring_update_rx) = mpsc::unbounded_channel();
         let p2pool_client = P2PoolClient::new();
         let p2pool_websocket_client = p2pool_client.websocket_client();
 
@@ -180,6 +208,13 @@ impl App {
             p2pool_running_status: None,
             p2pool_running_status_tx,
             p2pool_running_status_rx,
+            prometheus_service_status: None,
+            grafana_service_status: None,
+            monitoring_service_message: None,
+            monitoring_section_visible: false,
+            monitoring_status_refresh_pending: false,
+            monitoring_update_tx,
+            monitoring_update_rx,
             bitcoin_chain_info_tx,
             bitcoin_chain_info_rx,
             p2pool_live_tx,
@@ -365,6 +400,123 @@ impl App {
         }
     }
 
+    /// Refresh monitoring service status when the Monitoring section becomes visible.
+    pub fn refresh_monitoring_status_if_visible(&mut self) {
+        let visible = self.current_screen == CurrentScreen::Monitoring;
+        if visible && !self.monitoring_section_visible {
+            self.refresh_monitoring_service_statuses();
+        }
+        self.monitoring_section_visible = visible;
+    }
+
+    /// Start an asynchronous status query for both monitoring services.
+    pub fn refresh_monitoring_service_statuses(&mut self) {
+        if self.monitoring_status_refresh_pending {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.prometheus_service_status = Some(Err("Async runtime is unavailable".to_string()));
+            self.grafana_service_status = Some(Err("Async runtime is unavailable".to_string()));
+            return;
+        };
+        self.monitoring_status_refresh_pending = true;
+        let update_tx = self.monitoring_update_tx.clone();
+        runtime.spawn_blocking(move || {
+            let prometheus = MonitoringServices::status(MonitoringService::Prometheus)
+                .map_err(|error| error.to_string());
+            let grafana = MonitoringServices::status(MonitoringService::Grafana)
+                .map_err(|error| error.to_string());
+            let _ = update_tx.send(MonitoringServiceUpdate::Statuses {
+                prometheus,
+                grafana,
+            });
+        });
+    }
+
+    /// Apply a monitoring action and query its service status on a blocking worker.
+    pub fn run_monitoring_service_action(
+        &mut self,
+        service: MonitoringService,
+        action: ServiceAction,
+    ) {
+        self.monitoring_service_message = Some(format!(
+            "{} {}...",
+            monitoring_service_label(service),
+            monitoring_action_progressive(action)
+        ));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.monitoring_service_message = Some(format!(
+                "{} {} failed: async runtime is unavailable",
+                monitoring_service_label(service),
+                action.label().to_lowercase()
+            ));
+            return;
+        };
+        let update_tx = self.monitoring_update_tx.clone();
+        runtime.spawn_blocking(move || {
+            let result = match action {
+                ServiceAction::Start => MonitoringServices::start(service),
+                ServiceAction::Stop => MonitoringServices::stop(service),
+                ServiceAction::Restart => MonitoringServices::restart(service),
+            }
+            .map_err(|error| error.to_string());
+            let status = MonitoringServices::status(service).map_err(|error| error.to_string());
+            let _ = update_tx.send(MonitoringServiceUpdate::Action {
+                service,
+                action,
+                result,
+                status,
+            });
+        });
+    }
+
+    /// Receive completed monitoring status and action queries without blocking the UI.
+    pub fn poll_monitoring_services(&mut self) {
+        while let Ok(update) = self.monitoring_update_rx.try_recv() {
+            match update {
+                MonitoringServiceUpdate::Statuses {
+                    prometheus,
+                    grafana,
+                } => {
+                    self.monitoring_status_refresh_pending = false;
+                    self.prometheus_service_status = Some(prometheus);
+                    self.grafana_service_status = Some(grafana);
+                }
+                MonitoringServiceUpdate::Action {
+                    service,
+                    action,
+                    result,
+                    status,
+                } => {
+                    self.set_monitoring_service_status(service, status);
+                    self.monitoring_service_message = Some(match result {
+                        Ok(()) => format!(
+                            "{} {} successfully",
+                            monitoring_service_label(service),
+                            monitoring_action_past_tense(action)
+                        ),
+                        Err(error) => format!(
+                            "{} {} failed: {error}",
+                            monitoring_service_label(service),
+                            action.label().to_lowercase()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    fn set_monitoring_service_status(
+        &mut self,
+        service: MonitoringService,
+        status: Result<String, String>,
+    ) {
+        match service {
+            MonitoringService::Prometheus => self.prometheus_service_status = Some(status),
+            MonitoringService::Grafana => self.grafana_service_status = Some(status),
+        }
+    }
+
     fn push_limited<T>(items: &mut Vec<T>, item: T, max_len: usize) {
         items.push(item);
         if items.len() > max_len {
@@ -481,13 +633,153 @@ impl Default for App {
     }
 }
 
+fn monitoring_service_label(service: MonitoringService) -> &'static str {
+    match service {
+        MonitoringService::Prometheus => "Prometheus",
+        MonitoringService::Grafana => "Grafana",
+    }
+}
+
+fn monitoring_action_progressive(action: ServiceAction) -> &'static str {
+    match action {
+        ServiceAction::Start => "starting",
+        ServiceAction::Stop => "stopping",
+        ServiceAction::Restart => "restarting",
+    }
+}
+
+fn monitoring_action_past_tense(action: ServiceAction) -> &'static str {
+    match action {
+        ServiceAction::Start => "started",
+        ServiceAction::Stop => "stopped",
+        ServiceAction::Restart => "restarted",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::systemd::user_p2pool_config_dir;
     use futures_util::StreamExt;
+    #[cfg(unix)]
+    use serial_test::serial;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn monitoring_status_refresh_runs_when_section_becomes_visible() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let systemctl = directory.path().join("systemctl");
+        std::fs::write(
+            &systemctl,
+            "#!/bin/sh\nif [ \"$2\" = \"show\" ]; then echo active; exit 0; fi\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))?;
+
+        let old_path = std::env::var_os("PATH");
+        let old_xdg_config = std::env::var_os("XDG_CONFIG_HOME");
+        let old_pdm_config = std::env::var_os("PDM_CONFIG_DIR");
+        let path = match old_path.as_ref() {
+            Some(path) => format!("{}:{}", directory.path().display(), path.to_string_lossy()),
+            None => directory.path().display().to_string(),
+        };
+        unsafe {
+            std::env::set_var("PATH", path);
+            std::env::set_var("XDG_CONFIG_HOME", directory.path().join("xdg"));
+            std::env::set_var("PDM_CONFIG_DIR", directory.path().join("pdm-config"));
+        }
+
+        let mut app = App::new();
+        app.current_screen = CurrentScreen::P2PoolStatus;
+        app.p2pool_status_tab = MAX_P2POOL_STATUS_TAB;
+        app.refresh_monitoring_status_if_visible();
+        assert!(app.prometheus_service_status.is_none());
+
+        app.current_screen = CurrentScreen::Monitoring;
+        app.refresh_monitoring_status_if_visible();
+        let refresh_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while app.monitoring_status_refresh_pending {
+                app.poll_monitoring_services();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            app.poll_monitoring_services();
+        })
+        .await;
+
+        unsafe {
+            match old_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+            match old_xdg_config {
+                Some(path) => std::env::set_var("XDG_CONFIG_HOME", path),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match old_pdm_config {
+                Some(path) => std::env::set_var("PDM_CONFIG_DIR", path),
+                None => std::env::remove_var("PDM_CONFIG_DIR"),
+            }
+        }
+        refresh_result.expect("monitoring status refresh should complete");
+        assert_eq!(
+            app.prometheus_service_status,
+            Some(Ok("active".to_string()))
+        );
+        assert_eq!(app.grafana_service_status, Some(Ok("active".to_string())));
+        Ok(())
+    }
+
+    #[test]
+    fn poll_monitoring_services_applies_successful_action_feedback_and_status() {
+        let mut app = App::new();
+        app.monitoring_update_tx
+            .send(MonitoringServiceUpdate::Action {
+                service: MonitoringService::Prometheus,
+                action: ServiceAction::Start,
+                result: Ok(()),
+                status: Ok("active".to_string()),
+            })
+            .unwrap();
+
+        app.poll_monitoring_services();
+
+        assert_eq!(
+            app.monitoring_service_message.as_deref(),
+            Some("Prometheus started successfully")
+        );
+        assert_eq!(
+            app.prometheus_service_status,
+            Some(Ok("active".to_string()))
+        );
+    }
+
+    #[test]
+    fn poll_monitoring_services_applies_error_feedback_and_unknown_status() {
+        let mut app = App::new();
+        app.monitoring_update_tx
+            .send(MonitoringServiceUpdate::Action {
+                service: MonitoringService::Grafana,
+                action: ServiceAction::Restart,
+                result: Err("permission denied".to_string()),
+                status: Err("unit query failed".to_string()),
+            })
+            .unwrap();
+
+        app.poll_monitoring_services();
+
+        assert_eq!(
+            app.monitoring_service_message.as_deref(),
+            Some("Grafana restart failed: permission denied")
+        );
+        assert_eq!(
+            app.grafana_service_status,
+            Some(Err("unit query failed".to_string()))
+        );
+    }
 
     #[test]
     fn poll_bitcoin_chain_info_updates_state_on_success() {
