@@ -73,6 +73,10 @@ impl StatusBar {
                 spans.extend(hint("←→", "Switch tab"));
                 spans.extend(hint("q", "Quit"));
             }
+            CurrentScreen::Monitoring => {
+                spans.extend(hint("↑↓", "Navigate sidebar"));
+                spans.extend(hint("q", "Quit"));
+            }
             _ => {
                 spans.extend(hint("↑↓", "Navigate sidebar"));
                 spans.extend(hint("Enter", "Select"));

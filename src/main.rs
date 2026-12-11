@@ -12,7 +12,7 @@ use pdm::config::{apply_edit as apply_p2pool_edit, flatten_config};
 use pdm::grafana;
 use pdm::prometheus;
 use pdm::settings::{load_settings, save_settings};
-use pdm::systemd::{P2PoolV2Service, ServiceAction, instance_from_config_path};
+use pdm::systemd::{MonitoringService, P2PoolV2Service, ServiceAction, instance_from_config_path};
 use pdm::ui;
 use std::ops::ControlFlow;
 
@@ -87,6 +87,8 @@ where
         app.poll_peer_info();
         app.poll_live_p2pool_events();
         app.poll_p2pool_running_status();
+        app.poll_monitoring_services();
+        app.refresh_monitoring_status_if_visible();
         terminal.draw(|f| ui::ui(f, app))?;
 
         if event::poll(Duration::from_millis(100))?
@@ -171,6 +173,21 @@ fn dispatch_key(key: event::KeyEvent, app: &mut App) -> KeyOutcome {
                 } else {
                     AppAction::None
                 }
+            }
+            k => sidebar_nav(k, app),
+        },
+
+        CurrentScreen::Monitoring => match key.code {
+            KeyCode::Char(key @ ('p' | 'o' | 'u' | 'g' | 'h' | 'j')) => {
+                let (service, action) = match key {
+                    'p' => (MonitoringService::Prometheus, ServiceAction::Start),
+                    'o' => (MonitoringService::Prometheus, ServiceAction::Stop),
+                    'u' => (MonitoringService::Prometheus, ServiceAction::Restart),
+                    'g' => (MonitoringService::Grafana, ServiceAction::Start),
+                    'h' => (MonitoringService::Grafana, ServiceAction::Stop),
+                    _ => (MonitoringService::Grafana, ServiceAction::Restart),
+                };
+                AppAction::MonitoringService(service, action)
             }
             k => sidebar_nav(k, app),
         },
@@ -481,6 +498,10 @@ fn handle_action_with_writers(
             }
         }
 
+        AppAction::MonitoringService(service, action) => {
+            app.run_monitoring_service_action(service, action);
+        }
+
         AppAction::None => {}
     }
 
@@ -578,6 +599,7 @@ fn save_p2pool_config(path: &std::path::Path, cfg: &P2PoolConfig) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdm::app::SIDEBAR_ITEMS;
     use ratatui::backend::TestBackend;
     use serial_test::serial;
 
@@ -924,6 +946,90 @@ port = 46884
     }
 
     #[test]
+    fn dispatch_key_monitoring_section_maps_service_controls() {
+        let mut app = App::new();
+        app.current_screen = CurrentScreen::Monitoring;
+
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('p')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Prometheus,
+                ServiceAction::Start
+            ))
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('o')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Prometheus,
+                ServiceAction::Stop
+            ))
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('u')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Prometheus,
+                ServiceAction::Restart
+            ))
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('g')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Grafana,
+                ServiceAction::Start
+            ))
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('h')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Grafana,
+                ServiceAction::Stop
+            ))
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('j')), &mut app),
+            KeyOutcome::Action(AppAction::MonitoringService(
+                MonitoringService::Grafana,
+                ServiceAction::Restart
+            ))
+        ));
+    }
+
+    #[test]
+    fn dispatch_key_monitoring_controls_are_ignored_in_the_system_tab() {
+        let mut app = App::new();
+        app.current_screen = CurrentScreen::P2PoolStatus;
+        app.p2pool_status_tab = 3;
+
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('p')), &mut app),
+            KeyOutcome::Action(AppAction::None)
+        ));
+        assert!(matches!(
+            dispatch_key(press(KeyCode::Char('g')), &mut app),
+            KeyOutcome::Action(AppAction::None)
+        ));
+    }
+
+    #[test]
+    fn monitoring_section_is_reachable_through_main_navigation() {
+        let monitoring_index = SIDEBAR_ITEMS
+            .iter()
+            .position(|(_, screen)| *screen == CurrentScreen::Monitoring)
+            .expect("Monitoring is listed in the main navigation");
+        let mut app = App::new();
+        app.sidebar_index = monitoring_index;
+
+        run(AppAction::ToggleMenu, &mut app);
+
+        assert_eq!(app.current_screen, CurrentScreen::Monitoring);
+
+        app.sidebar_index = 3;
+        run(AppAction::ToggleMenu, &mut app);
+
+        assert_eq!(app.current_screen, CurrentScreen::P2PoolStatus);
+    }
+
+    #[test]
     fn dispatch_key_service_controls_are_ignored_on_other_p2pool_tabs() {
         let mut app = App::new();
         app.current_screen = CurrentScreen::P2PoolStatus;
@@ -1144,7 +1250,7 @@ port = 46884
     #[test]
     fn open_explorer_for_settings_sets_state() {
         let mut app = App::new();
-        app.sidebar_index = 4;
+        app.sidebar_index = 5;
         app.toggle_menu();
 
         let flow = handle_action(AppAction::OpenExplorerForSettings(1), &mut app).unwrap();
